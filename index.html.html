@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MT5 Trading Dashboard</title>
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.0/firebase-app.js";
+import { getDatabase, ref, onValue }
+   from "https://www.gstatic.com/firebasejs/10.7.0/firebase-database.js";
+
+const FIREBASE_URL = "https://mt5-dashboard-15c8b-default-rtdb.asia-southeast1.firebasedatabase.app";
+const app = initializeApp({ databaseURL: FIREBASE_URL });
+const db = getDatabase(app);
+
+let allAccounts = {};
+let currentFilter = 'all';
+let currentSort = { col: 'alias', dir: 'asc' };
+let searchTerm = '';
+
+const fmt = (n, d=2) => Number(n||0).toLocaleString('en-US', {minimumFractionDigits:d, maximumFractionDigits:d});
+const fmtSign = (n, d=2) => (n>=0?'+':'') + fmt(n, d);
+const ago = (ts) => {
+   const s = Math.floor(Date.now()/1000 - (ts||0));
+   if (s < 60) return s + 's ago';
+   if (s < 3600) return Math.floor(s/60) + 'm ago';
+   if (s < 86400) return Math.floor(s/3600) + 'h ago';
+   return Math.floor(s/86400) + 'd ago';
+};
+
+function getThaiTime() {
+   const now = new Date();
+   const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
+   return new Date(utcMs + (7 * 3600000));
+}
+
+function getMarketStatus() {
+   const t = getThaiTime();
+   const day = t.getDay();
+   const hour = t.getHours();
+   const totalSec = hour * 3600 + t.getMinutes() * 60 + t.getSeconds();
+   const ref4am = 4 * 3600;
+   let isOpen, nextEvent, nextEventName, sessionName, sessionEmoji;
+
+   if (day === 6 || day === 0) isOpen = false;
+   else if (day === 5 && totalSec >= ref4am) isOpen = false;
+   else if (day === 1 && totalSec < ref4am) isOpen = false;
+   else isOpen = true;
+
+   if (isOpen) {
+      if (hour >= 4 && hour < 13) { sessionName = 'Sydney + Tokyo'; sessionEmoji = '🌏'; }
+      else if (hour >= 13 && hour < 16) { sessionName = 'Tokyo + London'; sessionEmoji = '🌏🇬🇧'; }
+      else if (hour >= 16 && hour < 20) { sessionName = 'London'; sessionEmoji = '🇬🇧'; }
+      else if (hour >= 20) { sessionName = 'London + NY'; sessionEmoji = '🇬🇧🇺🇸'; }
+      else { sessionName = 'NY late + Sydney'; sessionEmoji = '🇺🇸'; }
+      let secsToFriClose;
+      if (day === 5) secsToFriClose = (ref4am + 86400) - totalSec;
+      else { const d2f = (5 - day + 7) % 7; secsToFriClose = d2f * 86400 + ref4am - totalSec; }
+      nextEvent = secsToFriClose;
+      nextEventName = 'Market closes';
+   } else {
+      let secsToMonOpen;
+      if (day === 5 && totalSec >= ref4am) secsToMonOpen = (3 * 86400) - (totalSec - ref4am);
+      else if (day === 6) secsToMonOpen = (2 * 86400) + (ref4am - totalSec);
+      else if (day === 0) secsToMonOpen = 86400 + (ref4am - totalSec);
+      else if (day === 1) secsToMonOpen = ref4am - totalSec;
+      nextEvent = secsToMonOpen;
+      nextEventName = 'Market opens';
+      sessionName = 'Weekend';
+      sessionEmoji = '💤';
+   }
+   return { isOpen, nextEvent, nextEventName, sessionName, sessionEmoji, thaiTime: t };
+}
+
+function fmtCountdown(secs) {
+   if (secs <= 0) return '00:00:00';
+   const d = Math.floor(secs / 86400);
+   const h = Math.floor((secs % 86400) / 3600);
+   const m = Math.floor((secs % 3600) / 60);
+   const s = secs % 60;
+   const pad = (n) => String(n).padStart(2,'0');
+   if (d > 0) return `${d}d ${pad(h)}:${pad(m)}:${pad(s)}`;
+   return `${pad(h)}:${pad(m)}:${pad(s)}`;
+}
+
+function updateMarketBar() {
+   const m = getMarketStatus();
+   const bar = document.getElementById('market-bar');
+   const t = m.thaiTime;
+   const timeStr = `${String(t.getHours()).padStart(2,'0')}:${String(t.getMinutes()).padStart(2,'0')}:${String(t.getSeconds()).padStart(2,'0')}`;
+   bar.className = 'market-bar ' + (m.isOpen ? 'open' : 'closed');
+   bar.innerHTML = `
+      <div class="market-status">
+         <span class="dot ${m.isOpen?'on':'off'}"></span>
+         <span class="status-text">${m.isOpen ? 'Market open' : 'Market closed'}</span>
+         <span class="session-pill">${m.sessionEmoji} ${m.sessionName}</span>
+      </div>
+      <div class="market-meta">
+         <span>Bangkok ${timeStr}</span>
+         <span class="dot-sep">·</span>
+         <span>${m.nextEventName} in <b>${fmtCountdown(m.nextEvent)}</b></span>
+      </div>`;
+}
+
+function getPeaks() { try { return JSON.parse(localStorage.getItem('mt5_peaks') || '{}'); } catch(e) { return {}; } }
+function savePeaks(p) { localStorage.setItem('mt5_peaks', JSON.stringify(p)); }
+function getHistory(alias) { try { return JSON.parse(localStorage.getItem('mt5_hist_'+alias) || '[]'); } catch(e) { return []; } }
+function saveHistory(alias, hist) { localStorage.setItem('mt5_hist_'+alias, JSON.stringify(hist)); }
+function getFirstSeen() { try { return JSON.parse(localStorage.getItem('mt5_seen') || '{}'); } catch(e) { return {}; } }
+function saveFirstSeen(s) { localStorage.setItem('mt5_seen', JSON.stringify(s)); }
+
+function updateLocalState(accounts) {
+   const peaks = getPeaks();
+   const seen = getFirstSeen();
+   const now = Math.floor(Date.now()/1000);
+   Object.entries(accounts).forEach(([alias, a]) => {
+      const eq = a.equity || 0;
+      if (!peaks[alias]) peaks[alias] = { peak: eq, maxDD: 0 };
+      if (eq > peaks[alias].peak) peaks[alias].peak = eq;
+      const dd = peaks[alias].peak > 0 ? (peaks[alias].peak - eq) / peaks[alias].peak * 100 : 0;
+      if (dd > peaks[alias].maxDD) peaks[alias].maxDD = dd;
+      if (!seen[alias]) seen[alias] = now;
+      const hist = getHistory(alias);
+      const lastEntry = hist[hist.length-1];
+      if (!lastEntry || (now - lastEntry.ts) >= 60) {
+         hist.push({ ts: now, eq: eq });
+         while (hist.length > 0 && (now - hist[0].ts) > 86400) hist.shift();
+         if (hist.length > 1500) hist.shift();
+         saveHistory(alias, hist);
+      }
+   });
+   savePeaks(peaks);
+   saveFirstSeen(seen);
+}
+
+function sparkline(history, width=80, height=24) {
+   if (history.length < 2) return '<svg width="'+width+'" height="'+height+'"></svg>';
+   const eqs = history.map(h => h.eq);
+   const min = Math.min(...eqs), max = Math.max(...eqs);
+   const range = max - min || 1;
+   const last = eqs[eqs.length-1], first = eqs[0];
+   const color = last >= first ? '#3b6d11' : '#a32d2d';
+   const points = eqs.map((eq, i) => {
+      const x = (i / (eqs.length-1)) * width;
+      const y = height - ((eq - min) / range) * height;
+      return x.toFixed(1) + ',' + y.toFixed(1);
+   }).join(' ');
+   return `<svg width="${width}" height="${height}" style="display:block">
+      <polyline points="${points}" fill="none" stroke="${color}" stroke-width="1.5"/>
+   </svg>`;
+}
+
+function buildRows() {
+   const peaks = getPeaks();
+   const seen = getFirstSeen();
+   const now = Math.floor(Date.now()/1000);
+   const market = getMarketStatus();
+
+   let entries = Object.entries(allAccounts).map(([alias, a]) => {
+      const stale = (now - (a.updated||0)) > 60;
+      const isOnline = a.online && !stale;
+      const balance = a.balance || 0;
+      const equity = a.equity || 0;
+      const profit = a.profit || 0;
+      const profitPct = balance > 0 ? (profit/balance)*100 : 0;
+      const floating = equity - balance;
+      const dd = peaks[alias]?.peak > 0 ? (peaks[alias].peak - equity) / peaks[alias].peak * 100 : 0;
+      const maxDD = peaks[alias]?.maxDD || 0;
+      const onlineSince = seen[alias] ? now - seen[alias] : 0;
+      let statusType, statusLabel;
+      if (isOnline) { statusType = 'on'; statusLabel = 'Live'; }
+      else if (!market.isOpen) { statusType = 'closed'; statusLabel = 'Market closed'; }
+      else { statusType = 'off'; statusLabel = 'Offline'; }
+      return { alias, ...a, isOnline, balance, equity, profit, profitPct, floating, dd, maxDD, onlineSince, statusType, statusLabel };
+   });
+
+   if (currentFilter === 'win') entries = entries.filter(e => e.profit > 0);
+   if (currentFilter === 'loss') entries = entries.filter(e => e.profit < 0);
+   if (searchTerm) entries = entries.filter(e => e.alias.toLowerCase().includes(searchTerm));
+
+   entries.sort((a,b) => {
+      let va = a[currentSort.col], vb = b[currentSort.col];
+      if (typeof va === 'string') return currentSort.dir==='asc' ? va.localeCompare(vb) : vb.localeCompare(va);
+      return currentSort.dir==='asc' ? va-vb : vb-va;
+   });
+   return entries;
+}
+
+function render() {
+   updateLocalState(allAccounts);
+   updateMarketBar();
+   const list = document.getElementById('list');
+   const allEntries = Object.entries(allAccounts);
+
+   if (allEntries.length === 0) {
+      list.innerHTML = '<div class="empty">ยังไม่มีข้อมูล รอ EA ส่งมา...</div>';
+      ['count','online','total-bal','total-eq','total-pl','total-pos','best-name','worst-name'].forEach(id => {
+         const el = document.getElementById(id); if (el) el.textContent = '─';
+      });
+      return;
+   }
+
+   const rows = buildRows();
+   let totalBal = 0, totalEq = 0, totalProf = 0, totalPos = 0, online = 0;
+   allEntries.forEach(([alias, a]) => {
+      const stale = (Date.now()/1000 - (a.updated||0)) > 60;
+      if (a.online && !stale) online++;
+      totalBal += (a.balance||0);
+      totalEq += (a.equity||0);
+      totalProf += (a.profit||0);
+      totalPos += (a.positions||0);
+   });
+
+   const allRowsForRanking = Object.entries(allAccounts).map(([alias, a]) => {
+      const balance = a.balance || 0;
+      const profit = a.profit || 0;
+      return { alias, profitPct: balance>0 ? (profit/balance)*100 : 0 };
+   }).filter(r => r.profitPct !== 0);
+
+   const best = allRowsForRanking.reduce((a,b) => b.profitPct > (a?.profitPct ?? -Infinity) ? b : a, null);
+   const worst = allRowsForRanking.reduce((a,b) => b.profitPct < (a?.profitPct ?? Infinity) ? b : a, null);
+
+   document.getElementById('count').textContent = `${allEntries.length} accounts`;
+   document.getElementById('online').textContent = `${online} online`;
+   document.getElementById('total-bal').textContent = fmt(totalBal);
+   document.getElementById('total-eq').textContent = fmt(totalEq);
+   const eqChange = totalBal > 0 ? ((totalEq-totalBal)/totalBal*100) : 0;
+   const eqEl = document.getElementById('eq-change');
+   eqEl.textContent = `${eqChange>=0?'▲':'▼'} ${fmtSign(eqChange,2)}%`;
+   eqEl.className = 'sub ' + (eqChange>=0?'win':'loss');
+   const plEl = document.getElementById('total-pl');
+   plEl.textContent = fmtSign(totalProf);
+   plEl.className = 'big ' + (totalProf>=0?'win':'loss');
+   document.getElementById('total-pos').textContent = totalPos;
+   document.getElementById('best-name').textContent = best ? `${best.alias} (${fmtSign(best.profitPct,2)}%)` : '─';
+   document.getElementById('worst-name').textContent = worst ? `${worst.alias} (${fmtSign(worst.profitPct,2)}%)` : '─';
+
+   if (rows.length === 0) {
+      list.innerHTML = '<div class="empty">ไม่มีข้อมูลตรงกับตัวกรอง</div>';
+      return;
+   }
+
+   list.innerHTML = `
+      <div class="row header-row">
+         <div class="th sortable" data-col="alias">Account ${sortArrow('alias')}</div>
+         <div class="th">Chart 24h</div>
+         <div class="th sortable" data-col="equity">Balance / Equity ${sortArrow('equity')}</div>
+         <div class="th sortable" data-col="profit">Profit ${sortArrow('profit')}</div>
+         <div class="th sortable" data-col="dd">Drawdown ${sortArrow('dd')}</div>
+         <div class="th">Floating</div>
+         <div class="th sortable" data-col="positions">Pos ${sortArrow('positions')}</div>
+         <div class="th" style="text-align:right">Status</div>
+      </div>` + rows.map(r => {
+         const profitClass = r.profit > 0 ? 'win' : r.profit < 0 ? 'loss' : 'neutral';
+         const floatClass = r.floating > 0 ? 'win' : r.floating < 0 ? 'loss' : 'neutral';
+         const ddClass = r.dd > 5 ? 'loss' : r.dd > 0 ? 'warn' : '';
+         const hist = getHistory(r.alias);
+         const rowClass = !r.isOnline ? (r.statusType === 'closed' ? 'sleeping' : 'stale') : '';
+         return `
+         <div class="row ${rowClass}">
+            <div class="col-name">
+               <div class="alias">${r.alias}</div>
+               <div class="meta">tracked ${ago(Math.floor(Date.now()/1000) - r.onlineSince)}</div>
+            </div>
+            <div>${sparkline(hist)}</div>
+            <div>
+               <div class="val">${fmt(r.balance)} / ${fmt(r.equity)}</div>
+               <div class="meta">${fmtSign(r.equity-r.balance)} unrealized</div>
+            </div>
+            <div>
+               <div class="val ${profitClass}">${fmtSign(r.profit)}</div>
+               <div class="meta">${fmtSign(r.profitPct,2)}%</div>
+            </div>
+            <div>
+               <div class="val ${ddClass}">${fmt(r.dd)}%</div>
+               <div class="meta">max ${fmt(r.maxDD)}%</div>
+            </div>
+            <div class="val ${floatClass}">${fmtSign(r.floating)}</div>
+            <div class="val">${r.positions||0}</div>
+            <div class="col-status">
+               <div class="badge ${r.statusType}">● ${r.statusLabel}</div>
+               <div class="meta" style="margin-top:3px">${ago(r.updated)}</div>
+            </div>
+         </div>`;
+      }).join('');
+
+   document.querySelectorAll('.sortable').forEach(el => {
+      el.onclick = () => {
+         const col = el.dataset.col;
+         if (currentSort.col === col) currentSort.dir = currentSort.dir === 'asc' ? 'desc' : 'asc';
+         else { currentSort.col = col; currentSort.dir = 'desc'; }
+         render();
+      };
+   });
+}
+
+function sortArrow(col) {
+   if (currentSort.col !== col) return '<span class="arrow">⇅</span>';
+   return currentSort.dir === 'asc' ? '<span class="arrow active">↑</span>' : '<span class="arrow active">↓</span>';
+}
+
+window.setFilter = (f) => {
+   currentFilter = f;
+   document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+   document.getElementById('btn-'+f).classList.add('active');
+   render();
+};
+
+window.exportCSV = () => {
+   const rows = buildRows();
+   const headers = ['Alias','Balance','Equity','Profit','Profit%','Floating','DD%','MaxDD%','Positions','Status','LastUpdate'];
+   const csv = [headers.join(',')];
+   rows.forEach(r => {
+      csv.push([r.alias, r.balance.toFixed(2), r.equity.toFixed(2), r.profit.toFixed(2),
+         r.profitPct.toFixed(2), r.floating.toFixed(2), r.dd.toFixed(2), r.maxDD.toFixed(2),
+         r.positions||0, r.statusLabel, new Date((r.updated||0)*1000).toISOString()].join(','));
+   });
+   const blob = new Blob([csv.join('\n')], {type:'text/csv'});
+   const url = URL.createObjectURL(blob);
+   const a = document.createElement('a');
+   a.href = url; a.download = 'mt5_dashboard_' + new Date().toISOString().slice(0,10) + '.csv';
+   a.click(); URL.revokeObjectURL(url);
+};
+
+window.resetPeaks = () => {
+   if (confirm('รีเซ็ต peak equity และ Max DD ของทุกบัญชี? (ไม่ลบข้อมูล Firebase)')) {
+      localStorage.removeItem('mt5_peaks');
+      localStorage.removeItem('mt5_seen');
+      Object.keys(allAccounts).forEach(a => localStorage.removeItem('mt5_hist_'+a));
+      render();
+   }
+};
+
+document.getElementById('search').addEventListener('input', e => {
+   searchTerm = e.target.value.toLowerCase();
+   render();
+});
+
+onValue(ref(db, 'accounts'), (snap) => {
+   allAccounts = snap.val() || {};
+   render();
+});
+
+setInterval(updateMarketBar, 1000);
+setInterval(render, 5000);
+</script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;background:#fafaf7;color:#2c2c2a;min-height:100vh;padding:24px}
+.container{max-width:1320px;margin:0 auto}
+.market-bar{padding:10px 16px;border-radius:8px;margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;font-size:13px;border:1px solid;flex-wrap:wrap;gap:10px}
+.market-bar.open{background:#eaf3de;border-color:#c0dd97;color:#27500a}
+.market-bar.closed{background:#f1efe8;border-color:#d3d1c7;color:#5f5e5a}
+.market-status{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.market-bar .dot{width:10px;height:10px;border-radius:50%;display:inline-block}
+.market-bar .dot.on{background:#3b6d11;box-shadow:0 0 8px #3b6d11}
+.market-bar .dot.off{background:#888780}
+.market-bar .status-text{font-weight:600;font-size:14px}
+.session-pill{background:rgba(255,255,255,0.6);padding:3px 10px;border-radius:12px;font-size:11px;font-weight:500}
+.market-meta{font-size:11px;color:inherit;opacity:0.85;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.market-meta b{font-weight:600;font-variant-numeric:tabular-nums}
+.dot-sep{opacity:0.4}
+.header{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:14px;border-bottom:1px solid #e5e5e0;padding-bottom:12px;gap:14px;flex-wrap:wrap}
+h1{font-size:20px;font-weight:600;margin-bottom:3px}
+.sub-info{color:#888780;font-size:12px}
+.toolbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.search-box{background:#fff;border:1px solid #d3d1c7;border-radius:6px;padding:6px 10px;font-size:12px;width:160px;outline:none}
+.search-box:focus{border-color:#888780}
+.filter-btn{background:#fff;border:1px solid #d3d1c7;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer;color:#888780;transition:all 0.15s}
+.filter-btn:hover{background:#f1efe8}
+.filter-btn.active{background:#2c2c2a;color:#fff;border-color:#2c2c2a}
+.action-btn{background:#fff;border:1px solid #d3d1c7;border-radius:6px;padding:6px 10px;font-size:12px;cursor:pointer;color:#444}
+.action-btn:hover{background:#f1efe8}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:12px}
+.stat{background:#fff;border:1px solid #e5e5e0;border-radius:8px;padding:12px 14px}
+.stat .label{color:#888780;font-size:10px;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:4px}
+.stat .big{font-size:20px;font-weight:600}
+.stat .sub{color:#888780;font-size:10px;margin-top:3px}
+.ranking{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:18px}
+.rank-card{background:#fff;border:1px solid #e5e5e0;border-radius:8px;padding:10px 14px;display:flex;justify-content:space-between;align-items:center}
+.rank-card .label{color:#888780;font-size:10px;text-transform:uppercase;letter-spacing:0.5px}
+.rank-card .val{font-weight:600;font-size:13px}
+.list{background:#fff;border:1px solid #e5e5e0;border-radius:8px;overflow:hidden;margin-bottom:14px}
+.row{padding:10px 14px;display:grid;grid-template-columns:140px 90px 1.2fr 1.1fr 1.1fr 0.9fr 60px 110px;gap:10px;align-items:center;border-bottom:1px solid #e5e5e0;transition:background 0.15s}
+.row:last-child{border-bottom:none}
+.row:hover:not(.header-row){background:#fafaf7}
+.row.stale{opacity:0.55}
+.row.sleeping{opacity:0.7}
+.row.header-row{background:#f5f4ed;font-size:10px;text-transform:uppercase;letter-spacing:0.5px;color:#666;padding:8px 14px}
+.th{font-weight:500}
+.th.sortable{cursor:pointer;user-select:none}
+.th.sortable:hover{color:#2c2c2a}
+.arrow{color:#b4b2a9;margin-left:2px}
+.arrow.active{color:#2c2c2a}
+.col-name .alias{font-weight:600;font-size:13px}
+.meta{color:#888780;font-size:10px;margin-top:1px}
+.val{font-weight:500;font-size:12px}
+.val.win{color:#3b6d11;font-weight:600}
+.val.loss{color:#a32d2d;font-weight:600}
+.val.warn{color:#854f0b;font-weight:600}
+.val.neutral{color:#888780}
+.col-status{text-align:right}
+.badge{display:inline-block;padding:3px 9px;border-radius:11px;font-size:10px;font-weight:500;white-space:nowrap}
+.badge.on{background:#eaf3de;color:#3b6d11}
+.badge.off{background:#fceaea;color:#a32d2d}
+.badge.closed{background:#f1efe8;color:#5f5e5a}
+.win{color:#3b6d11}
+.loss{color:#a32d2d}
+.empty{padding:60px;text-align:center;color:#888780;font-size:13px}
+.footer{color:#888780;font-size:10px;text-align:right}
+@media(max-width:1100px){.row{grid-template-columns:1fr;gap:6px}.row.header-row{display:none}.col-status{text-align:left}.stats,.ranking{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<div class="container">
+
+<div id="market-bar" class="market-bar"></div>
+
+<div class="header">
+   <div>
+      <h1>Trading dashboard</h1>
+      <div class="sub-info"><span id="count">0 accounts</span> · <span id="online">0 online</span> · auto-refresh 10s</div>
+   </div>
+   <div class="toolbar">
+      <input type="text" id="search" class="search-box" placeholder="Search alias...">
+      <button id="btn-all" class="filter-btn active" onclick="setFilter('all')">All</button>
+      <button id="btn-win" class="filter-btn" onclick="setFilter('win')">Winning</button>
+      <button id="btn-loss" class="filter-btn" onclick="setFilter('loss')">Losing</button>
+      <button class="action-btn" onclick="exportCSV()">⬇ CSV</button>
+      <button class="action-btn" onclick="resetPeaks()" title="Reset peak/DD tracking">↺</button>
+   </div>
+</div>
+
+<div class="stats">
+   <div class="stat"><div class="label">Total balance</div><div class="big" id="total-bal">0.00</div><div class="sub">USD</div></div>
+   <div class="stat"><div class="label">Total equity</div><div class="big" id="total-eq">0.00</div><div class="sub" id="eq-change">▲ +0.00%</div></div>
+   <div class="stat"><div class="label">Total P/L</div><div class="big" id="total-pl">0.00</div><div class="sub">floating across all accounts</div></div>
+   <div class="stat"><div class="label">Open positions</div><div class="big" id="total-pos">0</div><div class="sub">across all accounts</div></div>
+</div>
+
+<div class="ranking">
+   <div class="rank-card"><span class="label">▲ Best account</span><span class="val win" id="best-name">─</span></div>
+   <div class="rank-card"><span class="label">▼ Worst account</span><span class="val loss" id="worst-name">─</span></div>
+</div>
+
+<div class="list" id="list"></div>
+
+<div class="footer">Local stats stored in browser · Market hours based on Bangkok time (UTC+7)</div>
+
+</div>
+</body>
+</html>
